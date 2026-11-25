@@ -29,7 +29,7 @@ const EMPTY_SEC = Number(process.env.EMPTY_SEC || 600);
 // 방 종료 후 이 시간 동안은 "원래 방장"만 같은 이름으로 재생성 가능(초). 기본 3분.
 const RESERVE_SEC = Number(process.env.RESERVE_SEC || 180);
 // sweeper 주기(초). 기본 3분.
-const SWEEP_SEC = Number(process.env.SWEEP_SEC || 180);
+const SWEEP_SEC = Number(process.env.SWEEP_SEC || 30);
 
 // ---- 채팅 번역(Google Cloud Translation v2 Basic, API 키 방식) ----
 // Google Cloud 프로젝트에서 "Cloud Translation API" 사용 설정 후 만든 API 키를
@@ -99,9 +99,19 @@ function clientIp(req) {
     (req.socket && req.socket.remoteAddress) || '';
 }
 
-function markEnded(room, host) {
+function markEnded(room, host, meta) {
   if (room) {
-    recentlyEnded.set(room, { host: host || '', endedAt: Math.floor(Date.now() / 1000) });
+    const m = meta || {};
+    recentlyEnded.set(room, {
+      host: host || '',
+      endedAt: Math.floor(Date.now() / 1000),
+      // 회의 제한: 방장이 곧바로 다시 만들면 이어서 쓰도록 기록(횟수 재차감·시간 초기화 방지).
+      createdAt: m.createdAt || 0,
+      maxDurationSec: m.maxDurationSec || 0,
+      quotaKey: m.quotaKey || '',
+      quotaCharged: !!m.quotaCharged,
+      otherAt: m.otherAt || 0,
+    });
   }
 }
 
@@ -211,6 +221,109 @@ const USAGE_ALERT_MINUTES = Number(process.env.USAGE_ALERT_MINUTES || 0);
 const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL || '';
 // /usage 조회 보호(설정 시 x-admin-key 헤더 또는 ?key= 가 일치해야 조회 가능).
 const ADMIN_KEY = process.env.ADMIN_KEY || '';
+
+// ---- 회의 제한(TV 구매 인증 무료 사용자) ----
+// 회의 1회 최대 시간과 계정당 월 개설 횟수. 값은 Firestore 문서 config/meetingLimits 에서
+// 바꾼다(재배포 불필요, 1분 안에 반영). 문서가 없으면 아래 기본값을 쓴다.
+//   { enabled, maxMinutes, monthlyRooms, chargeAfterMinutes,
+//     brands: { freedom: { enabled: false }, viewplus: { monthlyRooms: 3 } } }
+//  - brands 키는 패키지명 끝자리이고, 적은 항목만 전체 값을 덮어쓴다.
+//  - maxMinutes 0 = 기존 ROOM_MAX_SEC 사용, monthlyRooms 0 = 횟수 제한 없음.
+//  - 횟수는 방장 외 참가자가 들어오고 chargeAfterMinutes 뒤에 1회 차감한다.
+const MEETING_LIMIT_DEFAULTS = {
+  enabled: true,
+  maxMinutes: 90,
+  monthlyRooms: 2,
+  chargeAfterMinutes: 5,
+  brands: { freedom: { enabled: false } },
+};
+const LIMIT_CACHE_MS = 60 * 1000;
+let limitCfg = null;
+let limitCfgAt = 0;
+async function meetingLimitConfig() {
+  if (limitCfg && Date.now() - limitCfgAt < LIMIT_CACHE_MS) return limitCfg;
+  let doc = {};
+  try {
+    if (fbFirestore) {
+      const snap = await fbFirestore.collection('config').doc('meetingLimits').get();
+      if (snap.exists) doc = snap.data() || {};
+    }
+  } catch (e) {
+    console.log('meeting limit read failed:', e && e.message ? e.message : e);
+    if (limitCfg) return limitCfg; // 조회 실패 시 마지막 값 유지
+  }
+  limitCfg = {
+    ...MEETING_LIMIT_DEFAULTS,
+    ...doc,
+    brands: { ...MEETING_LIMIT_DEFAULTS.brands, ...(doc.brands || {}) },
+  };
+  limitCfgAt = Date.now();
+  return limitCfg;
+}
+function limitForApp(cfg, appId) {
+  const key = (appId || '').toString().split('.').pop();
+  const l = { ...cfg, ...((cfg.brands || {})[key] || {}) };
+  return {
+    enabled: l.enabled !== false,
+    maxMinutes: Math.max(0, Number(l.maxMinutes) || 0),
+    monthlyRooms: Math.max(0, Number(l.monthlyRooms) || 0),
+    chargeAfterMinutes: Math.max(0, Number(l.chargeAfterMinutes) || 0),
+  };
+}
+// 월 횟수는 한국시간 1일 0시에 초기화한다.
+function quotaMonthKey() {
+  return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 7);
+}
+// 방 메타데이터는 참가자에게 보이므로 계정 ID 대신 해시를 쓴다.
+// 구버전 앱 등 계정을 보내지 않으면 기기 identity 로 센다.
+function quotaKeyFor(account, identity) {
+  const raw = account ? `acct:${account}` : `dev:${identity}`;
+  return require('crypto').createHash('sha256').update(raw).digest('hex').slice(0, 24);
+}
+function quotaDoc(key) {
+  return fbFirestore.collection('meetingQuota').doc(`${quotaMonthKey()}__${key}`);
+}
+async function quotaUsed(key) {
+  if (!fbFirestore) return 0;
+  try {
+    const snap = await quotaDoc(key).get();
+    return snap.exists ? Number(snap.get('used') || 0) : 0;
+  } catch (e) {
+    console.log('quota read failed:', e && e.message ? e.message : e);
+    return 0; // 조회 실패 시 회의를 막지 않는다
+  }
+}
+// 진행 중이지만 아직 차감 전인 방 수(동시에 여러 방을 열어 횟수를 넘기는 것 방지).
+async function pendingQuotaRooms(key) {
+  const rooms = await roomSvc.listRooms();
+  return rooms.filter((r) => {
+    let m = {};
+    try { m = JSON.parse(r.metadata || '{}'); } catch (_) {}
+    return m.quotaKey === key && !m.quotaCharged && Number(r.numParticipants) > 0;
+  }).length;
+}
+// sweeper 에서 호출: 방장 외 참가자 입장 시각을 기록하고, 정해진 시간이 지나면 1회 차감.
+async function checkQuotaCharge(r, meta, now, lim) {
+  if (!meta.otherAt) {
+    if (Number(r.numParticipants) < 2) return;
+    const parts = await roomSvc.listParticipants(r.name);
+    if (!parts.some((p) => p.identity !== meta.host && !p.kind)) return;
+    meta.otherAt = now;
+    await roomSvc.updateRoomMetadata(r.name, JSON.stringify(meta));
+    return;
+  }
+  if (now - meta.otherAt < lim.chargeAfterMinutes * 60) return;
+  // 메타데이터를 먼저 바꾼다: 도중에 실패해도 같은 방이 두 번 차감되지 않는다.
+  meta.quotaCharged = true;
+  await roomSvc.updateRoomMetadata(r.name, JSON.stringify(meta));
+  if (!fbFirestore) return;
+  const admin = require('firebase-admin');
+  await quotaDoc(meta.quotaKey).set({
+    used: admin.firestore.FieldValue.increment(1),
+    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+  }, { merge: true });
+  console.log('meeting quota charged:', r.name);
+}
 
 function usageMonthKey(d) {
   d = d || new Date();
@@ -337,13 +450,110 @@ async function maybeCloseOnHostLeave(event, p) {
         console.log('host 재접속 → 방 유지:', name);
         return;
       }
+      let endedMeta = {};
+      try {
+        const f = await roomSvc.listRooms([name]);
+        if (f && f[0]) endedMeta = JSON.parse(f[0].metadata || '{}');
+      } catch (_) {}
       await roomSvc.deleteRoom(name);
-      markEnded(name, host);   // 방장이 잠시 뒤 같은 이름으로 재생성 가능하게 예약
+      markEnded(name, host, endedMeta);   // 방장이 잠시 뒤 같은 이름으로 재생성 가능하게 예약
       console.log('host left (탭 닫힘 등) → room closed:', name);
     } catch (e) {
       console.log('host-left 재확인/삭제 생략:', e && e.message ? e.message : e);
     }
   }, HOST_LEAVE_GRACE_SEC * 1000);
+}
+
+// ---- 회의별 사용 기록 + 월 요약(유료화·광고 판단 자료) ----
+// 참가자가 나갈 때마다 방 세션(sid)별 문서에 누적한다. 기기·계정은 해시로만 남긴다.
+//   - 저장 위치: 컬렉션 meetingStats / 문서 room.sid
+//   - 조회: GET /usage-stats[?month=YYYY-MM]  (/usage 와 같은 관리자 키)
+function statHash(s) {
+  return require('crypto').createHash('sha256').update(String(s)).digest('hex').slice(0, 16);
+}
+function statType(roomName) {
+  if (roomName.startsWith('cctv-')) return 'CCTV';
+  if (roomName.startsWith('dm-')) return '통화';
+  return '미팅';
+}
+async function addMeetingStat(event, p, appId, minutes, leftAt) {
+  const room = event.room || {};
+  if (!fbFirestore || !room.sid || !room.name) return;
+  const admin = require('firebase-admin');
+  let meta = {};
+  try { meta = JSON.parse(room.metadata || '{}'); } catch (_) {}
+  const doc = {
+    month: quotaMonthKey(),
+    type: statType(room.name),
+    brand: (appId || '').split('.').pop() || 'unknown',
+    room: room.name,
+    lastAt: leftAt,
+    participantMinutes: admin.firestore.FieldValue.increment(minutes),
+    participants: admin.firestore.FieldValue.arrayUnion(statHash(p.identity)),
+  };
+  const startedAt = Number(room.creationTime || 0);
+  if (startedAt > 0) doc.startedAt = startedAt;
+  if (meta.ownerKey) doc.owner = meta.ownerKey;
+  await fbFirestore.collection('meetingStats').doc(room.sid).set(doc, { merge: true });
+}
+function sizeBucket(n) {
+  if (n <= 2) return String(Math.max(1, n));
+  if (n <= 5) return '3-5';
+  if (n <= 10) return '6-10';
+  return '11+';
+}
+function summarizeStats(docs) {
+  const round = (v) => Math.round(v * 100) / 100;
+  const acc = {};
+  for (const d of docs) {
+    const type = d.type || '미팅';
+    const t = acc[type] || (acc[type] = {
+      sessions: 0, oneToOne: 0, people: 0, durationMin: 0, timed: 0, minutes: 0,
+      sizes: {}, users: new Set(), brands: {},
+    });
+    const n = Array.isArray(d.participants) ? d.participants.length : 0;
+    const minutes = Number(d.participantMinutes || 0);
+    t.sessions += 1;
+    t.people += n;
+    t.minutes += minutes;
+    if (n === 2) t.oneToOne += 1;
+    const b = sizeBucket(n);
+    t.sizes[b] = (t.sizes[b] || 0) + 1;
+    if (d.startedAt && d.lastAt > d.startedAt) {
+      t.durationMin += (d.lastAt - d.startedAt) / 60;
+      t.timed += 1;
+    }
+    // 활성 사용자: 회의=개설 계정, CCTV=카메라(방), 통화=참가 기기.
+    if (type === 'CCTV') t.users.add(d.room);
+    else if (type === '통화') (d.participants || []).forEach((x) => t.users.add(x));
+    else t.users.add(d.owner || d.room);
+    const br = t.brands[d.brand || 'unknown'] ||
+      (t.brands[d.brand || 'unknown'] = { sessions: 0, participantMinutes: 0 });
+    br.sessions += 1;
+    br.participantMinutes = round(br.participantMinutes + minutes);
+  }
+  const byType = {};
+  let totalMinutes = 0;
+  for (const [type, t] of Object.entries(acc)) {
+    totalMinutes += t.minutes;
+    byType[type] = {
+      sessions: t.sessions,
+      oneToOneRate: round(t.oneToOne / t.sessions),
+      avgParticipants: round(t.people / t.sessions),
+      avgDurationMin: t.timed ? round(t.durationMin / t.timed) : null,
+      participantMinutes: round(t.minutes),
+      sizeDistribution: t.sizes,
+      activeUsers: t.users.size,
+      minutesPerActiveUser: t.users.size ? round(t.minutes / t.users.size) : 0,
+      brands: t.brands,
+    };
+  }
+  return {
+    sessions: docs.length,
+    participantMinutes: round(totalMinutes),
+    participantHours: round(totalMinutes / 60),
+    byType,
+  };
 }
 
 async function handleLkWebhookEvent(event) {
@@ -364,6 +574,11 @@ async function handleLkWebhookEvent(event) {
   try { brand = JSON.parse(p.metadata || '{}').appId || ''; } catch (_) {}
   const roomName = (event.room && event.room.name) || '';
   await addUsage(brand, minutes, roomName);
+  try {
+    await addMeetingStat(event, p, brand, minutes, leftAt);
+  } catch (e) {
+    console.log('meeting stat failed:', e && e.message ? e.message : e);
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -439,6 +654,32 @@ const server = http.createServer(async (req, res) => {
       updatedAtText: fmtKst(data.updatedAt),
       recentRooms,
     }));
+  }
+
+  // 월 사용 요약(회의 수·1:1 비율·인원 분포·활성 사용자): GET /usage-stats[?month=YYYY-MM]
+  if (url.pathname === '/usage-stats') {
+    if (ADMIN_KEY) {
+      const k = (req.headers['x-admin-key'] ||
+        url.searchParams.get('key') || '').toString();
+      if (k !== ADMIN_KEY) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ error: 'forbidden' }));
+      }
+    }
+    const month = (url.searchParams.get('month') || quotaMonthKey()).toString();
+    try {
+      const snap = fbFirestore
+        ? await fbFirestore.collection('meetingStats').where('month', '==', month).get()
+        : { docs: [] };
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        month,
+        ...summarizeStats(snap.docs.map((d) => d.data())),
+      }));
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: String(e) }));
+    }
   }
 
   // 현재 활성 방(시작됐고 아직 종료 안 된 방) — LiveKit 실시간 조회.
@@ -646,7 +887,7 @@ const server = http.createServer(async (req, res) => {
         return res.end(JSON.stringify({ error: '방장만 종료할 수 있습니다.' }));
       }
       await roomSvc.deleteRoom(room);
-      markEnded(room, meta.host || identity); // 종료 후 RESERVE_SEC 동안 방장만 재생성 허용
+      markEnded(room, meta.host || identity, meta); // 종료 후 RESERVE_SEC 동안 방장만 재생성 허용
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({ ok: true }));
     } catch (e) {
@@ -1055,6 +1296,25 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // 내 회의 제한·남은 개설 횟수: GET /meeting-quota?account=&identity=&appId=
+  if (url.pathname === '/meeting-quota') {
+    const lim = limitForApp(await meetingLimitConfig(), url.searchParams.get('appId'));
+    const account = (url.searchParams.get('account') || '').toString();
+    const ident = (url.searchParams.get('identity') || '').toString();
+    const counted = lim.enabled && lim.monthlyRooms > 0 && (account || ident);
+    const used = counted ? await quotaUsed(quotaKeyFor(account, ident)) : 0;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({
+      limited: lim.enabled,
+      maxMinutes: lim.enabled ? lim.maxMinutes : 0,
+      monthlyRooms: lim.enabled ? lim.monthlyRooms : 0,
+      used,
+      remaining: lim.enabled && lim.monthlyRooms > 0
+        ? Math.max(0, lim.monthlyRooms - used)
+        : null,
+    }));
+  }
+
   if (url.pathname !== '/token') {
     res.writeHead(404);
     return res.end('not found');
@@ -1224,6 +1484,32 @@ const server = http.createServer(async (req, res) => {
             error: '최근까지 사용된 방 이름입니다. 잠시 후 다시 시도하세요.',
           }));
         }
+
+        // 회의 제한: 공유 방(dm/cctv)은 제외. 방장이 예약창 안에 같은 방을 다시 만들면
+        // 이전 회의를 이어가는 것으로 본다(앱 오류 재시작 시 횟수를 다시 쓰지 않고,
+        // 시간 제한도 처음부터 다시 시작되지 않는다).
+        const limitAppId = (url.searchParams.get('appId') || '').toString();
+        const lim = isShareRoom
+          ? null
+          : limitForApp(await meetingLimitConfig(), limitAppId);
+        const limited = !!(lim && lim.enabled);
+        const counted = limited && lim.monthlyRooms > 0;
+        const account = (url.searchParams.get('account') || '').toString();
+        const qKey = counted ? quotaKeyFor(account, identity) : '';
+        const carried = limited && rec && rec.host === identity &&
+          rec.quotaKey === qKey && rec.maxDurationSec &&
+          (now - rec.createdAt) < rec.maxDurationSec ? rec : null;
+        if (counted && !(carried && carried.quotaCharged)) {
+          const used = await quotaUsed(qKey);
+          const pending = await pendingQuotaRooms(qKey);
+          if (used + pending >= lim.monthlyRooms) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            return res.end(JSON.stringify({
+              error: `이번 달 회의 개설 ${lim.monthlyRooms}회를 모두 사용했습니다. 다음 달 1일부터 다시 만들 수 있습니다.`,
+              code: 'meeting_quota_exceeded',
+            }));
+          }
+        }
         recentlyEnded.delete(room); // 재생성되면 예약 해제
 
         // 회원/비회원 차등 유지시간.
@@ -1231,12 +1517,27 @@ const server = http.createServer(async (req, res) => {
         //   (예: 검증된 세션/토큰 확인). 지금은 인증 체계가 없어 전원 게스트 취급.
         const isMember = false;
         // CCTV 방은 최대 유지시간 제한 없음(카메라가 앱을 끄면 빈 방이 되어 emptyTimeout으로 종료).
-        const maxSec = isCctv ? 0 : (isMember ? ROOM_MAX_SEC_MEMBER : ROOM_MAX_SEC);
+        const baseSec = isCctv ? 0 : (isMember ? ROOM_MAX_SEC_MEMBER : ROOM_MAX_SEC);
+        const maxSec = carried
+          ? carried.maxDurationSec
+          : (limited && lim.maxMinutes > 0 ? lim.maxMinutes * 60 : baseSec);
 
         // 만들기: 공개/비공개 모두 즉시 생성. 방장(host)=생성자 identity 저장.
         // createdAt + maxDurationSec: 최대 유지시간 초과 시 sweeper가 자동 종료.
-        const meta = { host: identity, createdAt: now };
+        const meta = { host: identity, createdAt: carried ? carried.createdAt : now };
         if (maxSec > 0) meta.maxDurationSec = maxSec;
+        if (!isShareRoom) meta.ownerKey = quotaKeyFor(account, identity); // 사용 통계용
+        if (counted) {
+          meta.quotaKey = qKey;
+          meta.quotaApp = limitAppId;
+          meta.quotaCharged = carried ? carried.quotaCharged : false;
+          meta.otherAt = carried ? carried.otherAt : 0;
+          // 운영자가 Firestore 에서 알아볼 수 있게 계정을 문서에 남긴다.
+          if (fbFirestore) {
+            quotaDoc(qKey).set({ user: account || identity, month: quotaMonthKey() },
+              { merge: true }).catch(() => {});
+          }
+        }
         // 비번 집합(그룹별 여러 개)이 오면 그 전체를 유효 비번으로 저장. 없으면 단일 pin.
         if (pinsSet.length) {
           meta.private = true;
@@ -1304,9 +1605,16 @@ setInterval(async () => {
           (now - meta.createdAt) >= meta.maxDurationSec) {
         try {
           await roomSvc.deleteRoom(r.name);
-          markEnded(r.name, meta.host); // 자동 종료도 예약 대상(방장만 재생성)
+          markEnded(r.name, meta.host, meta); // 자동 종료도 예약 대상(방장만 재생성)
           console.log('auto-closed (time limit):', r.name);
         } catch (_) {}
+      } else if (meta.quotaKey && !meta.quotaCharged) {
+        try {
+          const lim = limitForApp(await meetingLimitConfig(), meta.quotaApp);
+          await checkQuotaCharge(r, meta, now, lim);
+        } catch (e) {
+          console.log('quota charge failed:', e && e.message ? e.message : e);
+        }
       }
     }
     // 만료된 예약 정리
@@ -1337,5 +1645,5 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`  VoIP(iOS)   = ${apnProviders ? `yes (topic ${APNS_BUNDLE_ID}.voip; prod키=${apnProviders.prod ? 'Y' : 'N'} dev키=${apnProviders.sandbox ? 'Y' : 'N'})` : 'NO (APNS_KEY_P8/KEY_ID/TEAM_ID 필요 — iOS 꺼진앱 수신 불가)'}`);
   console.log(`  사용량 집계 = ${fbFirestore ? 'yes (POST /livekit-webhook, GET /usage)' : 'NO (Firestore 없음)'}`);
   console.log(`  사용량 알림 = ${USAGE_ALERT_MINUTES ? `${USAGE_ALERT_MINUTES}분 기준 80/100%${ALERT_WEBHOOK_URL ? '' : ' (ALERT_WEBHOOK_URL 없음 → 로그만)'}` : 'off'}`);
-  console.log(`  엔드포인트  = GET /token | POST /translate | POST /call | POST /cctv-wake | POST /cctv-pins | GET /cctv-name | POST /cctv-viewer | GET /cctv-viewers | POST /cctv-block | POST /livekit-webhook | GET /usage | GET /rooms`);
+  console.log(`  엔드포인트  = GET /token | POST /translate | POST /call | POST /cctv-wake | POST /cctv-pins | GET /cctv-name | POST /cctv-viewer | GET /cctv-viewers | POST /cctv-block | POST /livekit-webhook | GET /usage | GET /rooms | GET /meeting-quota | GET /usage-stats`);
 });
