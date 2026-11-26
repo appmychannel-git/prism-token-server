@@ -275,6 +275,25 @@ function limitForApp(cfg, appId) {
     chargeAfterMinutes: Math.max(0, Number(l.chargeAfterMinutes) || 0),
   };
 }
+// ---- 포인트로 산 회의 횟수·시간 ----
+// 뷰플러스 포인트(POST /api/point/spend)로 결제한 분량을 여기 쌓는다.
+// 무료 한도(meetingQuota/{YYYY-MM}__{key})와 **문서를 분리**하는 것이 핵심이다 —
+// 무료 한도 문서는 달이 바뀌면 통째로 새로 생기므로 거기에 넣으면 돈 주고 산 것이
+// 월초에 증발한다. 구매분은 월 키가 없는 meetingQuotaBought/{key} 에 쌓고, 쓸 때 깎는다.
+const POINT_API_BASE = process.env.POINT_API_BASE || 'https://viewplus.co.kr/api/point';
+// 구매 검증 스위치. 로컬 테스트 외에는 끄지 않는다 — 끄면 누구나 POST 로 횟수를 만들 수 있다.
+const POINT_VERIFY = String(process.env.POINT_VERIFY || '1') !== '0';
+// "회의 시간 60분 연장" 한 장이 늘려 주는 분. 상품명과 함께 바꿔야 한다.
+const EXTEND_UNIT_MIN = Number(process.env.EXTEND_UNIT_MIN || 60);
+// 품목 → 지급량. **앱이 보낸 rooms/minutes 는 믿지 않는다**(믿으면 rooms:999 를 보내면 된다).
+// 앱은 itemId·quantity 만 보내고 실제 지급량은 이 표가 정한다.
+// 뷰플러스 카탈로그에 품목을 추가하면 여기에도 추가해야 한다.
+const ITEM_GRANTS = {
+  'meeting-rooms-1': { rooms: 1, minutes: 0 },
+  'meeting-rooms-5': { rooms: 5, minutes: 0 },
+  'meeting-minutes-60': { rooms: 0, minutes: EXTEND_UNIT_MIN },
+};
+
 // 월 횟수는 한국시간 1일 0시에 초기화한다.
 function quotaMonthKey() {
   return new Date(Date.now() + 9 * 3600 * 1000).toISOString().slice(0, 7);
@@ -297,6 +316,64 @@ async function quotaUsed(key) {
     console.log('quota read failed:', e && e.message ? e.message : e);
     return 0; // 조회 실패 시 회의를 막지 않는다
   }
+}
+// ---- 구매분 저장소 (월 키 없음 = 만료 없음) ----
+// meetingQuotaBought/{key}  : { rooms, minutes, user, updatedAt } — 남은 구매 잔량
+// meetingQuotaGrant/{key}__{requestId} : 멱등 기록. 같은 requestId 가 다시 오면 재지급하지 않는다.
+function boughtDoc(key) {
+  return fbFirestore.collection('meetingQuotaBought').doc(key);
+}
+function grantDoc(key, requestId) {
+  return fbFirestore.collection('meetingQuotaGrant').doc(`${key}__${requestId}`);
+}
+async function quotaBought(key) {
+  if (!fbFirestore) return { rooms: 0, minutes: 0 };
+  try {
+    const snap = await boughtDoc(key).get();
+    if (!snap.exists) return { rooms: 0, minutes: 0 };
+    return {
+      rooms: Math.max(0, Number(snap.get('rooms') || 0)),
+      minutes: Math.max(0, Number(snap.get('minutes') || 0)),
+    };
+  } catch (e) {
+    console.log('bought read failed:', e && e.message ? e.message : e);
+    return { rooms: 0, minutes: 0 }; // 조회 실패 시 구매분만 못 쓸 뿐, 무료 한도는 그대로
+  }
+}
+// requestId 는 Firestore 문서 ID 로도 쓰므로 형식을 좁게 제한한다.
+// 뷰플러스 /spend 규칙과 같은 문자 집합([A-Za-z0-9_.:-], 1~64자) + '.' '..' 금지.
+function validRequestId(s) {
+  return typeof s === 'string' && /^[A-Za-z0-9_.:-]{1,64}$/.test(s) &&
+    s !== '.' && s !== '..';
+}
+// 뷰플러스에서 "그 차감이 정말 일어났는지" 확인한다.
+// 앱이 보낸 사용자 토큰(ds_…)을 그대로 실어 /history?type=spend 를 읽고,
+// sourceRefId === requestId 인 행을 찾는다. 토큰은 저장하지 않는다(중계만).
+// 반환: { ok, amount, note, txId } | { ok:false, reason }
+async function verifySpend(bearer, requestId) {
+  if (!bearer) return { ok: false, reason: 'no_token' };
+  let res;
+  try {
+    res = await fetch(`${POINT_API_BASE}/history?type=spend&limit=50`, {
+      headers: { Authorization: bearer },
+    });
+  } catch (e) {
+    return { ok: false, reason: 'network', detail: String(e) };
+  }
+  if (res.status === 401) return { ok: false, reason: 'unauthorized' };
+  if (!res.ok) return { ok: false, reason: `http_${res.status}` };
+  let body = {};
+  try { body = await res.json(); } catch (_) { return { ok: false, reason: 'bad_json' }; }
+  if (body.ok !== true) return { ok: false, reason: body.code || 'not_ok' };
+  const items = (body.data && body.data.items) || [];
+  const hit = items.find((it) => it && it.sourceRefId === requestId);
+  if (!hit) return { ok: false, reason: 'spend_not_found' };
+  return {
+    ok: true,
+    amount: Math.abs(Number(hit.amount || 0)), // 차감은 음수로 온다
+    note: hit.note || '',
+    txId: hit.id || '',
+  };
 }
 // 진행 중이지만 아직 차감 전인 방 수(동시에 여러 방을 열어 횟수를 넘기는 것 방지).
 async function pendingQuotaRooms(key) {
@@ -325,11 +402,41 @@ async function checkQuotaCharge(r, meta, now, lim) {
   await roomSvc.updateRoomMetadata(r.name, JSON.stringify(meta));
   if (!fbFirestore) return;
   const admin = require('firebase-admin');
-  await quotaDoc(meta.quotaKey).set({
-    used: admin.firestore.FieldValue.increment(1),
-    updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-  }, { merge: true });
-  console.log('meeting quota charged:', r.name);
+  // 무료 한도를 넘긴 회의면 구매분에서 1회를 깎는다.
+  //   used 는 "이번 달 쓴 횟수"라 월초에 0 이 되지만, 구매분은 깎인 채로 남는다.
+  //   예) 무료 2 + 구매 1 → 3번째 회의에서 구매분 1→0. 다음 달 한도는 다시 2.
+  // 두 문서를 한 트랜잭션에서 고친다 — used 만 올라가고 구매분이 안 깎이면 공짜가 된다.
+  const qRef = quotaDoc(meta.quotaKey);
+  const bRef = boughtDoc(meta.quotaKey);
+  let consumedBought = false;
+  try {
+    await fbFirestore.runTransaction(async (tx) => {
+      const [qSnap, bSnap] = await Promise.all([tx.get(qRef), tx.get(bRef)]);
+      const used = Math.max(0, Number(qSnap.exists ? qSnap.get('used') || 0 : 0));
+      const boughtRooms = Math.max(0, Number(bSnap.exists ? bSnap.get('rooms') || 0 : 0));
+      const usedAfter = used + 1;
+      tx.set(qRef, {
+        used: usedAfter,
+        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      }, { merge: true });
+      // 무료분을 다 쓴 뒤의 회의만 구매분을 깎는다.
+      if (usedAfter > Math.max(0, Number(lim.monthlyRooms) || 0) && boughtRooms > 0) {
+        consumedBought = true;
+        tx.set(bRef, {
+          rooms: boughtRooms - 1,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+      }
+    });
+  } catch (e) {
+    // 트랜잭션이 깨지면 최소한 사용 횟수는 올린다(구매분은 남는다 = 사용자에게 유리한 쪽).
+    console.log('quota charge tx failed:', e && e.message ? e.message : e);
+    await quotaDoc(meta.quotaKey).set({
+      used: admin.firestore.FieldValue.increment(1),
+      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+    }, { merge: true }).catch(() => {});
+  }
+  console.log(`meeting quota charged: ${r.name}${consumedBought ? ' (구매분 1회 사용)' : ''}`);
 }
 
 function usageMonthKey(d) {
@@ -1303,21 +1410,203 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // 포인트로 산 분량 적립: POST /meeting-quota/grant
+  //
+  //   헤더  Authorization: Bearer ds_…        ← 마켓앱에서 읽은 사용자 토큰(저장 안 함)
+  //   본문  { account, identity, appId, requestId, itemId, quantity }
+  //
+  // 앱은 POST /api/point/spend 로 200 을 받은 **뒤** 같은 requestId 로 이걸 부른다.
+  // 둘 사이에서 앱이 죽으면 다음 기동에 같은 requestId 로 여기만 다시 부르면 된다
+  // (차감은 이미 끝났으므로 /spend 를 다시 부를 필요 없다).
+  //
+  // 안전장치 두 겹:
+  //  1) 지급량은 서버 표(ITEM_GRANTS)가 정한다. 앱이 보낸 rooms/minutes 는 쓰지 않는다.
+  //  2) 그 requestId 로 실제 차감이 있었는지 뷰플러스 /history 에서 확인한다(POINT_VERIFY).
+  // 운영자 수동 지급(환불 보전 등)은 x-admin-key 로 검증을 건너뛰고 rooms/minutes 직접 지정.
+  if (url.pathname === '/meeting-quota/grant') {
+    if (req.method !== 'POST') {
+      res.writeHead(405, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'POST 로 호출하세요.' }));
+    }
+    if (!fbFirestore) {
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'Firestore 가 연결되지 않았습니다.', code: 'no_store' }));
+    }
+    let body = {};
+    try {
+      body = JSON.parse((await readBody(req)) || '{}');
+    } catch (_) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: '잘못된 요청 본문(JSON) 입니다.' }));
+    }
+    const account = (body.account || '').toString();
+    const ident = (body.identity || '').toString();
+    if (!account && !ident) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: 'account 또는 identity 가 필요합니다.' }));
+    }
+    const requestId = (body.requestId || '').toString();
+    if (!validRequestId(requestId)) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        error: 'requestId 형식이 잘못되었습니다([A-Za-z0-9_.:-] 1~64자).',
+        code: 'bad_request_id',
+      }));
+    }
+    const adminOk = !!ADMIN_KEY &&
+      (req.headers['x-admin-key'] === ADMIN_KEY || url.searchParams.get('key') === ADMIN_KEY);
+
+    // 지급량 결정
+    const itemId = (body.itemId || '').toString();
+    const quantity = Math.max(1, Math.min(99, Number(body.quantity) || 1));
+    let grant;
+    if (adminOk && (body.rooms != null || body.minutes != null)) {
+      grant = {
+        rooms: Math.max(0, Math.floor(Number(body.rooms) || 0)),
+        minutes: Math.max(0, Math.floor(Number(body.minutes) || 0)),
+      };
+    } else {
+      const spec = ITEM_GRANTS[itemId];
+      if (!spec) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          error: `모르는 품목입니다: ${itemId || '(없음)'}`,
+          code: 'item_unknown',
+        }));
+      }
+      grant = { rooms: spec.rooms * quantity, minutes: spec.minutes * quantity };
+    }
+    if (grant.rooms <= 0 && grant.minutes <= 0) {
+      res.writeHead(400, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: '지급할 분량이 없습니다.', code: 'empty_grant' }));
+    }
+
+    const key = quotaKeyFor(account, ident);
+    const gRef = grantDoc(key, requestId);
+    const bRef = boughtDoc(key);
+    const admin = require('firebase-admin');
+
+    // 이미 처리한 requestId 면 검증(= 외부 호출)까지 가지 않고 바로 돌려준다.
+    let prior = null;
+    try {
+      const snap = await gRef.get();
+      if (snap.exists) prior = snap.data() || {};
+    } catch (e) {
+      console.log('grant read failed:', e && e.message ? e.message : e);
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error: '적립 기록을 읽지 못했습니다.', code: 'store_error' }));
+    }
+    if (prior) {
+      // 같은 requestId 로 다른 분량을 달라는 것은 앱 버그다(뷰플러스 REQUEST_MISMATCH 와 같은 취급).
+      if (Number(prior.rooms || 0) !== grant.rooms ||
+          Number(prior.minutes || 0) !== grant.minutes) {
+        res.writeHead(409, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          error: '같은 requestId 로 다른 분량을 요청했습니다.',
+          code: 'request_mismatch',
+          granted: { rooms: Number(prior.rooms || 0), minutes: Number(prior.minutes || 0) },
+        }));
+      }
+      const bought = await quotaBought(key);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, replayed: true, granted: grant, bought }));
+    }
+
+    // 실제 차감이 있었는지 뷰플러스에 확인한다.
+    if (POINT_VERIFY && !adminOk) {
+      const v = await verifySpend(req.headers['authorization'] || '', requestId);
+      if (!v.ok) {
+        const status = (v.reason === 'unauthorized' || v.reason === 'no_token') ? 401
+          : v.reason === 'spend_not_found' ? 409
+          : v.reason === 'network' ? 503 : 502;
+        console.log(`[grant] 검증 실패 requestId=${requestId} reason=${v.reason}`);
+        res.writeHead(status, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({
+          error: v.reason === 'spend_not_found'
+            ? '해당 requestId 의 포인트 차감 기록을 찾지 못했습니다.'
+            : v.reason === 'no_token'
+              ? 'Authorization: Bearer <마켓앱 토큰> 헤더가 필요합니다.'
+              : '포인트 차감을 확인하지 못했습니다.',
+          code: v.reason,
+        }));
+      }
+      body._verifiedAmount = v.amount;
+      body._txId = v.txId;
+    }
+
+    // 기록 + 잔량 증가를 한 트랜잭션으로. 동시에 두 번 와도 한 번만 들어간다.
+    let bought;
+    try {
+      bought = await fbFirestore.runTransaction(async (tx) => {
+        const gSnap = await tx.get(gRef);
+        const bSnap = await tx.get(bRef);
+        const cur = {
+          rooms: Math.max(0, Number(bSnap.exists ? bSnap.get('rooms') || 0 : 0)),
+          minutes: Math.max(0, Number(bSnap.exists ? bSnap.get('minutes') || 0 : 0)),
+        };
+        if (gSnap.exists) return cur; // 경합: 다른 요청이 먼저 넣었다
+        tx.set(gRef, {
+          key,
+          requestId,
+          itemId: itemId || null,
+          quantity,
+          rooms: grant.rooms,
+          minutes: grant.minutes,
+          points: body._verifiedAmount != null ? Number(body._verifiedAmount) : null,
+          txId: body._txId || null,
+          byAdmin: !!adminOk,
+          user: account || ident,
+          appId: (body.appId || '').toString() || null,
+          at: admin.firestore.FieldValue.serverTimestamp(),
+        });
+        tx.set(bRef, {
+          rooms: cur.rooms + grant.rooms,
+          minutes: cur.minutes + grant.minutes,
+          user: account || ident,
+          updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+        }, { merge: true });
+        return { rooms: cur.rooms + grant.rooms, minutes: cur.minutes + grant.minutes };
+      });
+    } catch (e) {
+      console.log('grant tx failed:', e && e.message ? e.message : e);
+      res.writeHead(503, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        error: '적립에 실패했습니다. 같은 requestId 로 다시 시도하세요.',
+        code: 'store_error',
+      }));
+    }
+    console.log(`[grant] ${account || ident} +${grant.rooms}회/${grant.minutes}분 ` +
+      `(${itemId}×${quantity}, requestId=${requestId})`);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    return res.end(JSON.stringify({ ok: true, replayed: false, granted: grant, bought }));
+  }
+
   // 내 회의 제한·남은 개설 횟수: GET /meeting-quota?account=&identity=&appId=
   if (url.pathname === '/meeting-quota') {
     const lim = limitForApp(await meetingLimitConfig(), url.searchParams.get('appId'));
     const account = (url.searchParams.get('account') || '').toString();
     const ident = (url.searchParams.get('identity') || '').toString();
     const counted = lim.enabled && lim.monthlyRooms > 0 && (account || ident);
-    const used = counted ? await quotaUsed(quotaKeyFor(account, ident)) : 0;
+    const key = (account || ident) ? quotaKeyFor(account, ident) : '';
+    const used = counted ? await quotaUsed(key) : 0;
+    // 구매분은 횟수 제한이 꺼져 있어도 보여 준다(산 것이 사라진 듯 보이면 안 된다).
+    const bought = key ? await quotaBought(key) : { rooms: 0, minutes: 0 };
     res.writeHead(200, { 'Content-Type': 'application/json' });
     return res.end(JSON.stringify({
       limited: lim.enabled,
       maxMinutes: lim.enabled ? lim.maxMinutes : 0,
       monthlyRooms: lim.enabled ? lim.monthlyRooms : 0,
       used,
+      // 구매 잔량. boughtMinutes 는 방을 만들 때 extend=1 로 한 장(EXTEND_UNIT_MIN 분)씩 쓴다.
+      boughtRooms: bought.rooms,
+      boughtMinutes: bought.minutes,
+      extendUnitMinutes: EXTEND_UNIT_MIN,
+      // 이번 달 실제 개설 가능 횟수 = 무료 한도 + 구매 잔량
+      allowance: lim.enabled && lim.monthlyRooms > 0
+        ? lim.monthlyRooms + bought.rooms
+        : null,
       remaining: lim.enabled && lim.monthlyRooms > 0
-        ? Math.max(0, lim.monthlyRooms - used)
+        ? Math.max(0, lim.monthlyRooms + bought.rooms - used)
         : null,
     }));
   }
@@ -1609,10 +1898,15 @@ const server = http.createServer(async (req, res) => {
         if (counted && !(carried && carried.quotaCharged)) {
           const used = await quotaUsed(qKey);
           const pending = await pendingQuotaRooms(qKey);
-          if (used + pending >= lim.monthlyRooms) {
+          // 포인트로 산 횟수는 무료 한도 위에 얹는다(월초에 사라지지 않는 별도 잔량).
+          const boughtRooms = (await quotaBought(qKey)).rooms;
+          const allowance = lim.monthlyRooms + boughtRooms;
+          if (used + pending >= allowance) {
             res.writeHead(403, { 'Content-Type': 'application/json' });
             return res.end(JSON.stringify({
-              error: `이번 달 회의 개설 ${lim.monthlyRooms}회를 모두 사용했습니다. 다음 달 1일부터 다시 만들 수 있습니다.`,
+              error: boughtRooms > 0
+                ? `이번 달 개설 가능 횟수 ${allowance}회(무료 ${lim.monthlyRooms} + 구매 ${boughtRooms})를 모두 사용했습니다.`
+                : `이번 달 회의 개설 ${lim.monthlyRooms}회를 모두 사용했습니다. 다음 달 1일부터 다시 만들 수 있습니다.`,
               code: 'meeting_quota_exceeded',
             }));
           }
@@ -1625,14 +1919,51 @@ const server = http.createServer(async (req, res) => {
         const isMember = false;
         // CCTV 방은 최대 유지시간 제한 없음(카메라가 앱을 끄면 빈 방이 되어 emptyTimeout으로 종료).
         const baseSec = isCctv ? 0 : (isMember ? ROOM_MAX_SEC_MEMBER : ROOM_MAX_SEC);
-        const maxSec = carried
+        let maxSec = carried
           ? carried.maxDurationSec
           : (limited && lim.maxMinutes > 0 ? lim.maxMinutes * 60 : baseSec);
+
+        // 포인트로 산 "회의 시간 60분 연장" 사용 — extend=1 일 때만 쓴다.
+        // 자동으로 쓰지 않는 이유: 일찍 끝낼 회의에 멋대로 한 장을 태우면 안 된다.
+        // 쓸지 말지는 앱 화면에서 사용자가 고르고, 서버는 시킬 때만 깎는다.
+        // 이어가기(carried)는 이미 늘어난 시간을 그대로 쓰므로 다시 깎지 않는다.
+        let extendUsedMin = 0;
+        if (limited && !carried && !isShareRoom && maxSec > 0 &&
+            ['1', 'true', 'y'].includes((url.searchParams.get('extend') || '').toLowerCase())) {
+          const eKey = quotaKeyFor(account, identity);
+          if (fbFirestore) {
+            try {
+              const admin = require('firebase-admin');
+              const eRef = boughtDoc(eKey);
+              extendUsedMin = await fbFirestore.runTransaction(async (tx) => {
+                const snap = await tx.get(eRef);
+                const have = Math.max(0, Number(snap.exists ? snap.get('minutes') || 0 : 0));
+                if (have < EXTEND_UNIT_MIN) return 0;
+                tx.set(eRef, {
+                  minutes: have - EXTEND_UNIT_MIN,
+                  updatedAt: admin.firestore.FieldValue.serverTimestamp(),
+                }, { merge: true });
+                return EXTEND_UNIT_MIN;
+              });
+            } catch (e) {
+              // 못 깎았으면 늘리지도 않는다 — 공짜 연장이 생기지 않게.
+              console.log('extend tx failed:', e && e.message ? e.message : e);
+              extendUsedMin = 0;
+            }
+          }
+          if (extendUsedMin > 0) {
+            maxSec += extendUsedMin * 60;
+            console.log(`[extend] ${account || identity} +${extendUsedMin}분 (room=${room})`);
+          }
+        }
 
         // 만들기: 공개/비공개 모두 즉시 생성. 방장(host)=생성자 identity 저장.
         // createdAt + maxDurationSec: 최대 유지시간 초과 시 sweeper가 자동 종료.
         const meta = { host: identity, createdAt: carried ? carried.createdAt : now };
         if (maxSec > 0) meta.maxDurationSec = maxSec;
+        // 이어가기 때 연장분이 따라가도록 기록(문의 대응·정산 확인용).
+        if (extendUsedMin > 0) meta.extendMin = extendUsedMin;
+        else if (carried && carried.extendMin) meta.extendMin = carried.extendMin;
         if (!isShareRoom) meta.ownerKey = quotaKeyFor(account, identity); // 사용 통계용
         if (counted) {
           meta.quotaKey = qKey;
@@ -1741,6 +2072,12 @@ setInterval(async () => {
   }
 }, SWEEP_SEC * 1000);
 
+// 테스트에서 내부 함수를 직접 부를 수 있게 열어 둔다(서버 동작에는 영향 없음).
+module.exports = {
+  server, checkQuotaCharge, quotaBought, quotaUsed, quotaKeyFor,
+  boughtDoc, quotaDoc, validRequestId, ITEM_GRANTS,
+};
+
 server.listen(PORT, '0.0.0.0', () => {
   console.log(`[prism-token-server] listening on :${PORT}`);
   console.log(`  LIVEKIT_URL = ${LIVEKIT_URL}`);
@@ -1752,5 +2089,5 @@ server.listen(PORT, '0.0.0.0', () => {
   console.log(`  VoIP(iOS)   = ${apnProviders ? `yes (topic ${APNS_BUNDLE_ID}.voip; prod키=${apnProviders.prod ? 'Y' : 'N'} dev키=${apnProviders.sandbox ? 'Y' : 'N'})` : 'NO (APNS_KEY_P8/KEY_ID/TEAM_ID 필요 — iOS 꺼진앱 수신 불가)'}`);
   console.log(`  사용량 집계 = ${fbFirestore ? 'yes (POST /livekit-webhook, GET /usage)' : 'NO (Firestore 없음)'}`);
   console.log(`  사용량 알림 = ${USAGE_ALERT_MINUTES ? `${USAGE_ALERT_MINUTES}분 기준 80/100%${ALERT_WEBHOOK_URL ? '' : ' (ALERT_WEBHOOK_URL 없음 → 로그만)'}` : 'off'}`);
-  console.log(`  엔드포인트  = GET /token | POST /translate | POST /call | POST /cctv-wake | POST /cctv-pins | GET /cctv-name | POST /cctv-viewer | GET /cctv-viewers | POST /cctv-block | POST /livekit-webhook | GET /usage | GET /rooms | GET /meeting-quota | GET /usage-stats`);
+  console.log(`  엔드포인트  = GET /token | POST /translate | POST /call | POST /cctv-wake | POST /cctv-pins | GET /cctv-name | POST /cctv-viewer | GET /cctv-viewers | POST /cctv-block | POST /livekit-webhook | GET /usage | GET /rooms | GET /meeting-quota | POST /meeting-quota/grant | GET /usage-stats`);
 });

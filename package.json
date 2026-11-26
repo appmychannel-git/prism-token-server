@@ -9,7 +9,8 @@
     "node": ">=18"
   },
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node test/all.js"
   },
   "dependencies": {
     "@parse/node-apn": "^6.0.1",
