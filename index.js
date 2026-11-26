@@ -12,7 +12,7 @@
 // 서버는 { serverUrl, participantToken } 을 반환합니다.
 
 const http = require('http');
-const { AccessToken, RoomServiceClient, WebhookReceiver } = require('livekit-server-sdk');
+const { AccessToken, RoomServiceClient, WebhookReceiver, TrackSource } = require('livekit-server-sdk');
 
 const LIVEKIT_URL = process.env.LIVEKIT_URL || 'wss://YOUR-PROJECT.livekit.cloud';
 const API_KEY = process.env.LIVEKIT_API_KEY || '';
@@ -93,6 +93,11 @@ const recentlyEnded = new Map();
 const PIN_MAX_FAILS = Number(process.env.PIN_MAX_FAILS || 10);
 const PIN_LOCK_SEC = Number(process.env.PIN_LOCK_SEC || 120); // 2분
 const pinAttempts = new Map(); // `${room}|${ip}` -> { fails, lockUntil(초) }
+
+// 휴대폰을 TV 카메라로: QR 코드 -> { room, owner(TV identity), ownerName, exp(초) }.
+// 메모리 보관(서버 재시작 시 QR 만 다시 띄우면 됨).
+const CAM_LINK_SEC = Number(process.env.CAM_LINK_SEC || 600); // 10분
+const camLinks = new Map();
 function clientIp(req) {
   const xff = (req.headers['x-forwarded-for'] || '').toString();
   return xff.split(',')[0].trim() ||
@@ -307,7 +312,9 @@ async function checkQuotaCharge(r, meta, now, lim) {
   if (!meta.otherAt) {
     if (Number(r.numParticipants) < 2) return;
     const parts = await roomSvc.listParticipants(r.name);
-    if (!parts.some((p) => p.identity !== meta.host && !p.kind)) return;
+    // TV 카메라로 붙은 휴대폰(tvcam-)은 다른 참가자로 세지 않는다.
+    if (!parts.some((p) => p.identity !== meta.host && !p.kind &&
+        !(p.identity || '').startsWith('tvcam-'))) return;
     meta.otherAt = now;
     await roomSvc.updateRoomMetadata(r.name, JSON.stringify(meta));
     return;
@@ -1313,6 +1320,106 @@ const server = http.createServer(async (req, res) => {
         ? Math.max(0, lim.monthlyRooms - used)
         : null,
     }));
+  }
+
+  // ---- 휴대폰을 TV 카메라로 ----
+  // 1) TV(회의 참가 중)가 GET /cam-link?room=&identity= (+X-Room-Pin) → 짧은 코드 발급.
+  //    TV 는 그 코드를 QR 로 띄운다(방 비번은 QR 에 넣지 않는다).
+  // 2) 휴대폰이 GET /cam-token?code= → 그 TV 의 카메라 전용 토큰(identity 'tvcam-<TV>').
+  //    카메라·마이크만 송출(데이터 불가). 앱은 이 참가자의 영상·소리를 TV 타일에 합쳐 보여준다.
+  if (url.pathname === '/cam-link') {
+    const room = (url.searchParams.get('room') || '').toString();
+    const owner = (url.searchParams.get('identity') || '').toString();
+    const pin = (req.headers['x-room-pin'] || '').toString().trim();
+    const fail = (code, error) => {
+      res.writeHead(code, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error }));
+    };
+    if (!room || !owner || owner.startsWith('tvcam-') || room.startsWith('cctv-') ||
+        room.startsWith('dm-')) {
+      return fail(400, 'bad request');
+    }
+    try {
+      const found = await roomSvc.listRooms([room]);
+      const r = found && found[0];
+      if (!r) return fail(404, '회의가 없습니다.');
+      let meta = {};
+      try { meta = JSON.parse(r.metadata || '{}'); } catch (_) {}
+      if (meta.private) {
+        const validPins = Array.isArray(meta.pins) && meta.pins.length
+          ? meta.pins : (meta.pin ? [meta.pin] : []);
+        if (!pin || !validPins.includes(pin)) return fail(403, 'pin');
+      }
+      const parts = await roomSvc.listParticipants(room);
+      const me = parts.find((p) => p.identity === owner);
+      if (!me) return fail(403, '회의에 참가 중이 아닙니다.');
+      const now = Math.floor(Date.now() / 1000);
+      // 같은 TV 가 다시 띄우면 이전 코드는 버린다.
+      for (const [c, rec] of camLinks) {
+        if (rec.exp < now || (rec.room === room && rec.owner === owner)) camLinks.delete(c);
+      }
+      let code;
+      do {
+        code = require('crypto').randomBytes(6).toString('base64')
+          .replace(/[^A-Za-z0-9]/g, '').slice(0, 8);
+      } while (code.length < 8 || camLinks.has(code));
+      camLinks.set(code, { room, owner, ownerName: me.name || '', exp: now + CAM_LINK_SEC });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ code, expiresIn: CAM_LINK_SEC }));
+    } catch (e) {
+      return fail(500, String(e && e.message ? e.message : e));
+    }
+  }
+
+  if (url.pathname === '/cam-token') {
+    const code = (url.searchParams.get('code') || '').toString();
+    const now = Math.floor(Date.now() / 1000);
+    const rec = camLinks.get(code);
+    const fail = (status, error) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ error }));
+    };
+    if (!rec || rec.exp < now) {
+      return fail(403, 'QR 이 만료됐습니다. TV 에서 QR 을 다시 띄워 주세요.');
+    }
+    if (!API_KEY || !API_SECRET) return fail(500, 'LiveKit key missing');
+    try {
+      const found = await roomSvc.listRooms([rec.room]);
+      if (!found || !found[0]) return fail(404, '회의가 끝났습니다.');
+      const parts = await roomSvc.listParticipants(rec.room);
+      const tv = parts.find((p) => p.identity === rec.owner);
+      if (!tv) return fail(404, 'TV 가 회의에 없습니다.');
+      const appId = (url.searchParams.get('appId') || '').toString();
+      const tvName = tv.name || rec.ownerName || '';
+      const at = new AccessToken(API_KEY, API_SECRET, {
+        identity: `tvcam-${rec.owner}`,
+        name: tvName ? `${tvName} 카메라` : '카메라',
+        ttl: '2h',
+        metadata: JSON.stringify({ appId, camFor: rec.owner }),
+      });
+      // 소리 모드(휴대폰에서 고름): 휴대폰 마이크+스피커(기본) / 휴대폰 마이크+TV 스피커 /
+      // TV 마이크·스피커. 그래서 마이크 송출·듣기를 허용하고, 고른 모드는 참가자
+      // 속성(tvAudio)으로 알린다 → TV 가 자기 마이크·스피커를 맞춰 끈다.
+      at.addGrant({
+        roomJoin: true,
+        room: rec.room,
+        canPublish: true,
+        canPublishSources: [TrackSource.CAMERA, TrackSource.MICROPHONE],
+        canSubscribe: true,
+        canPublishData: false,
+        canUpdateOwnMetadata: true,
+      });
+      const token = await at.toJwt();
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({
+        serverUrl: LIVEKIT_URL,
+        participantToken: token,
+        room: rec.room,
+        tvName,
+      }));
+    } catch (e) {
+      return fail(500, String(e && e.message ? e.message : e));
+    }
   }
 
   if (url.pathname !== '/token') {
